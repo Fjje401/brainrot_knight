@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -23,11 +25,46 @@ class AppDetectorService : AccessibilityService() {
             "com.google.android.youtube",
         )
 
-        private var activeSessionPackage: String? = null
-        private var awayStartTimeMillis: Long? = null
+        private var instance: AppDetectorService? = null
+
+        var activeSessionPackage: String? = null
+            private set
+        var sessionEndTimeMillis: Long = 0L
+            private set
+        var awayStartTimeMillis: Long? = null
+            private set
+
+        fun startSession(pkg: String, durationMinutes: Int) {
+            activeSessionPackage = pkg
+            sessionEndTimeMillis = SystemClock.elapsedRealtime() + durationMinutes * 60 * 1000L
+            awayStartTimeMillis = null
+            Log.d(TAG, "Started session for $pkg ($durationMinutes min). End time: $sessionEndTimeMillis")
+            instance?.scheduleTimeUpCheck()
+        }
+
+        fun extendSession(durationMinutes: Int) {
+            val now = SystemClock.elapsedRealtime()
+            val base = if (sessionEndTimeMillis > now) sessionEndTimeMillis else now
+            sessionEndTimeMillis = base + durationMinutes * 60 * 1000L
+            awayStartTimeMillis = null
+            Log.d(TAG, "Extended session for $activeSessionPackage (+${durationMinutes} min). New end time: $sessionEndTimeMillis")
+            instance?.scheduleTimeUpCheck()
+        }
+
+        fun endSession() {
+            Log.d(TAG, "Ending session for $activeSessionPackage")
+            activeSessionPackage = null
+            sessionEndTimeMillis = 0L
+            awayStartTimeMillis = null
+            instance?.cancelTimeUpCheck()
+        }
     }
 
     private var isReceiverRegistered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val timeUpRunnable = Runnable {
+        checkSessionTimeUp()
+    }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -50,12 +87,17 @@ class AppDetectorService : AccessibilityService() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         registerScreenReceiver()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        if (instance == this) {
+            instance = null
+        }
         unregisterScreenReceiver()
+        cancelTimeUpCheck()
     }
 
     private fun registerScreenReceiver() {
@@ -84,6 +126,30 @@ class AppDetectorService : AccessibilityService() {
         }
     }
 
+    private fun scheduleTimeUpCheck() {
+        cancelTimeUpCheck()
+        if (activeSessionPackage == null || sessionEndTimeMillis <= 0L) return
+        val remaining = sessionEndTimeMillis - SystemClock.elapsedRealtime()
+        val delay = maxOf(0L, remaining)
+        mainHandler.postDelayed(timeUpRunnable, delay)
+        Log.d(TAG, "Scheduled time up check in ${delay}ms")
+    }
+
+    private fun cancelTimeUpCheck() {
+        mainHandler.removeCallbacks(timeUpRunnable)
+    }
+
+    private fun checkSessionTimeUp() {
+        val pkg = activeSessionPackage ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now >= sessionEndTimeMillis) {
+            if (awayStartTimeMillis == null && !PauseActivity.isShowing) {
+                Log.d(TAG, "Time is up while user in target app $pkg. Launching Time's Up screen.")
+                launchPauseActivity(isTimesUp = true, pkg = pkg)
+            }
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             return
@@ -98,23 +164,34 @@ class AppDetectorService : AccessibilityService() {
         }
 
         if (TARGET_PACKAGES.contains(pkg)) {
-            checkAwayTimeout()
+            val wasAwayExpired = checkAwayTimeout()
+            val now = SystemClock.elapsedRealtime()
+
             if (activeSessionPackage == pkg) {
                 awayStartTimeMillis = null
+
+                // Check if session time has expired
+                if (now >= sessionEndTimeMillis) {
+                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Session time expired for $pkg. Launching Time's Up screen.")
+                    if (!PauseActivity.isShowing) {
+                        launchPauseActivity(isTimesUp = true, pkg = pkg)
+                    }
+                    return
+                }
+
                 Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Session active for $pkg. Skipping pause.")
                 return
             }
 
-            activeSessionPackage = pkg
-            awayStartTimeMillis = null
+            if (wasAwayExpired || activeSessionPackage == null) {
+                if (PauseActivity.isShowing) {
+                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: PauseActivity already showing. Skipping launch.")
+                    return
+                }
 
-            if (PauseActivity.isShowing) {
-                Log.d(TAG, "Package: $pkg, Class: $cls, Decision: PauseActivity already showing. Skipping launch.")
-                return
+                Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Target app $pkg detected with no active session. Launching PauseActivity.")
+                launchPauseActivity(isTimesUp = false, pkg = pkg)
             }
-
-            Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Target app $pkg detected. Launching PauseActivity.")
-            launchPauseActivity()
         } else {
             if (isHomeLauncher(pkg) || isLaunchableApp(pkg)) {
                 val activePkg = activeSessionPackage
@@ -148,8 +225,7 @@ class AppDetectorService : AccessibilityService() {
         val awayStart = awayStartTimeMillis ?: return false
         val awayDuration = SystemClock.elapsedRealtime() - awayStart
         if (awayDuration > TIMEOUT_MILLIS) {
-            activeSessionPackage = null
-            awayStartTimeMillis = null
+            endSession()
             return true
         }
         return false
@@ -175,9 +251,11 @@ class AppDetectorService : AccessibilityService() {
         return packageManager.getLaunchIntentForPackage(pkg) != null
     }
 
-    private fun launchPauseActivity() {
+    private fun launchPauseActivity(isTimesUp: Boolean, pkg: String) {
         val intent = Intent(this, PauseActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(PauseActivity.EXTRA_TIMES_UP, isTimesUp)
+            putExtra(PauseActivity.EXTRA_TARGET_PACKAGE, pkg)
         }
         startActivity(intent)
     }

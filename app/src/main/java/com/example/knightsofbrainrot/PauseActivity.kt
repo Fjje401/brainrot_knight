@@ -22,10 +22,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.knightsofbrainrot.ui.theme.KnightsofbrainrotTheme
@@ -35,25 +37,50 @@ class PauseActivity : ComponentActivity() {
 
     companion object {
         var isShowing: Boolean = false
+        const val EXTRA_TIMES_UP = "extra_times_up"
+        const val EXTRA_TARGET_PACKAGE = "extra_target_package"
     }
+
+    private var isTimesUpState by mutableStateOf(false)
+    private var targetPackageState by mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isShowing = true
         enableEdgeToEdge()
 
+        isTimesUpState = intent.getBooleanExtra(EXTRA_TIMES_UP, false)
+        targetPackageState = intent.getStringExtra(EXTRA_TARGET_PACKAGE) ?: ""
+
         onBackPressedDispatcher.addCallback(this) {
-            goHome()
+            handleCloseOrNeverMind()
         }
 
         setContent {
             KnightsofbrainrotTheme {
                 PauseScreen(
-                    onContinue = { finish() },
-                    onNeverMind = { goHome() },
+                    isTimesUp = isTimesUpState,
+                    onStartSession = { minutes ->
+                        AppDetectorService.startSession(targetPackageState, minutes)
+                        finish()
+                    },
+                    onExtendSession = { minutes ->
+                        AppDetectorService.extendSession(minutes)
+                        finish()
+                    },
+                    onCloseOrNeverMind = {
+                        handleCloseOrNeverMind()
+                    }
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        isTimesUpState = intent.getBooleanExtra(EXTRA_TIMES_UP, false)
+        targetPackageState = intent.getStringExtra(EXTRA_TARGET_PACKAGE) ?: ""
     }
 
     override fun onResume() {
@@ -64,6 +91,11 @@ class PauseActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         isShowing = false
+    }
+
+    private fun handleCloseOrNeverMind() {
+        AppDetectorService.endSession()
+        goHome()
     }
 
     private fun goHome() {
@@ -78,16 +110,26 @@ class PauseActivity : ComponentActivity() {
 
 @Composable
 fun PauseScreen(
-    onContinue: () -> Unit,
-    onNeverMind: () -> Unit,
+    isTimesUp: Boolean,
+    onStartSession: (Int) -> Unit,
+    onExtendSession: (Int) -> Unit,
+    onCloseOrNeverMind: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var secondsRemaining by remember { mutableIntStateOf(5) }
+    val context = LocalContext.current
+    val isDebug = remember(context) {
+        (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
 
-    LaunchedEffect(Unit) {
-        while (secondsRemaining > 0) {
-            delay(1000)
-            secondsRemaining--
+    var secondsRemaining by remember(isTimesUp) { mutableIntStateOf(if (isTimesUp) 0 else 5) }
+
+    LaunchedEffect(isTimesUp) {
+        if (!isTimesUp) {
+            secondsRemaining = 5
+            while (secondsRemaining > 0) {
+                delay(1000)
+                secondsRemaining--
+            }
         }
     }
 
@@ -102,46 +144,114 @@ fun PauseScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Text(
-                text = "You're here again",
-                style = MaterialTheme.typography.headlineLarge,
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            if (secondsRemaining > 0) {
+            if (isTimesUp) {
                 Text(
-                    text = secondsRemaining.toString(),
-                    style = MaterialTheme.typography.displayMedium,
-                    color = MaterialTheme.colorScheme.primary
+                    text = "Time's up",
+                    style = MaterialTheme.typography.headlineLarge,
+                    textAlign = TextAlign.Center
                 )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = "Your time for this app has ended.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(32.dp))
+
+                Button(
+                    onClick = { onExtendSession(5) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = "+5 min")
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                OutlinedButton(
+                    onClick = onCloseOrNeverMind,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = "Close")
+                }
             } else {
                 Text(
-                    text = "Ready",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.secondary
+                    text = "You're here again",
+                    style = MaterialTheme.typography.headlineLarge,
+                    textAlign = TextAlign.Center
                 )
-            }
 
-            Spacer(modifier = Modifier.height(32.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
-            Button(
-                onClick = onContinue,
-                enabled = secondsRemaining == 0,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(text = if (secondsRemaining > 0) "Continue ($secondsRemaining)" else "Continue")
-            }
+                if (secondsRemaining > 0) {
+                    Text(
+                        text = secondsRemaining.toString(),
+                        style = MaterialTheme.typography.displayMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else {
+                    Text(
+                        text = "Ready",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
 
-            Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(32.dp))
 
-            OutlinedButton(
-                onClick = onNeverMind,
-                enabled = true,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(text = "Never mind")
+                val isButtonsEnabled = secondsRemaining == 0
+
+                Button(
+                    onClick = { onStartSession(5) },
+                    enabled = isButtonsEnabled,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = if (isButtonsEnabled) "5 min" else "5 min ($secondsRemaining)")
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Button(
+                    onClick = { onStartSession(10) },
+                    enabled = isButtonsEnabled,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = if (isButtonsEnabled) "10 min" else "10 min ($secondsRemaining)")
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Button(
+                    onClick = { onStartSession(20) },
+                    enabled = isButtonsEnabled,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = if (isButtonsEnabled) "20 min" else "20 min ($secondsRemaining)")
+                }
+
+                if (isDebug) {
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = { onStartSession(1) },
+                        enabled = isButtonsEnabled,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(text = if (isButtonsEnabled) "1 min (debug)" else "1 min (debug) ($secondsRemaining)")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                OutlinedButton(
+                    onClick = onCloseOrNeverMind,
+                    enabled = true,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(text = "Never mind")
+                }
             }
         }
     }
