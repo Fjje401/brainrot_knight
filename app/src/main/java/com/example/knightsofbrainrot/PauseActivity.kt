@@ -37,20 +37,44 @@ class PauseActivity : ComponentActivity() {
 
     companion object {
         var isShowing: Boolean = false
+            private set
+        var currentPackage: String? = null
+            private set
+        var isTimesUp: Boolean = false
+            private set
+        private var activeInstance: PauseActivity? = null
+
         const val EXTRA_TIMES_UP = "extra_times_up"
         const val EXTRA_TARGET_PACKAGE = "extra_target_package"
+
+        fun closeIfPackage(pkg: String) {
+            if (isShowing && currentPackage == pkg) {
+                activeInstance?.finish()
+            }
+        }
+
+        fun finishIfShowing() {
+            if (isShowing) {
+                activeInstance?.finish()
+            }
+        }
     }
 
     private var isTimesUpState by mutableStateOf(false)
     private var targetPackageState by mutableStateOf("")
+    private var sessionGranted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isShowing = true
+        activeInstance = this
+        sessionGranted = false
         enableEdgeToEdge()
 
         isTimesUpState = intent.getBooleanExtra(EXTRA_TIMES_UP, false)
         targetPackageState = intent.getStringExtra(EXTRA_TARGET_PACKAGE) ?: ""
+        currentPackage = targetPackageState
+        isTimesUp = isTimesUpState
 
         onBackPressedDispatcher.addCallback(this) {
             handleCloseOrNeverMind()
@@ -59,12 +83,15 @@ class PauseActivity : ComponentActivity() {
         setContent {
             KnightsofbrainrotTheme {
                 PauseScreen(
+                    targetPackage = targetPackageState,
                     isTimesUp = isTimesUpState,
                     onStartSession = { minutes ->
+                        sessionGranted = true
                         AppDetectorService.startSession(targetPackageState, minutes)
                         finish()
                     },
                     onExtendSession = { minutes ->
+                        sessionGranted = true
                         AppDetectorService.extendSession(minutes)
                         finish()
                     },
@@ -79,21 +106,44 @@ class PauseActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        sessionGranted = false
         isTimesUpState = intent.getBooleanExtra(EXTRA_TIMES_UP, false)
         targetPackageState = intent.getStringExtra(EXTRA_TARGET_PACKAGE) ?: ""
+        currentPackage = targetPackageState
+        isTimesUp = isTimesUpState
     }
 
     override fun onResume() {
         super.onResume()
         isShowing = true
+        activeInstance = this
+        currentPackage = targetPackageState
+        isTimesUp = isTimesUpState
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!sessionGranted && activeInstance == this) {
+            AppDetectorService.endSession()
+            finish()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        isShowing = false
+        if (activeInstance == this) {
+            activeInstance = null
+            isShowing = false
+            currentPackage = null
+            isTimesUp = false
+            if (!sessionGranted) {
+                AppDetectorService.endSession()
+            }
+        }
     }
 
     private fun handleCloseOrNeverMind() {
+        sessionGranted = false
         AppDetectorService.endSession()
         goHome()
     }
@@ -110,6 +160,7 @@ class PauseActivity : ComponentActivity() {
 
 @Composable
 fun PauseScreen(
+    targetPackage: String,
     isTimesUp: Boolean,
     onStartSession: (Int) -> Unit,
     onExtendSession: (Int) -> Unit,
@@ -121,9 +172,9 @@ fun PauseScreen(
         (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
     }
 
-    var secondsRemaining by remember(isTimesUp) { mutableIntStateOf(if (isTimesUp) 0 else 5) }
+    var secondsRemaining by remember(targetPackage, isTimesUp) { mutableIntStateOf(if (isTimesUp) 0 else 5) }
 
-    LaunchedEffect(isTimesUp) {
+    LaunchedEffect(targetPackage, isTimesUp) {
         if (!isTimesUp) {
             secondsRemaining = 5
             while (secondsRemaining > 0) {

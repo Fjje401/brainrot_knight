@@ -20,11 +20,6 @@ class AppDetectorService : AccessibilityService() {
         private const val TAG = "PauseDebug"
         private const val TIMEOUT_MILLIS = 30_000L
 
-        private val TARGET_PACKAGES = setOf(
-            "com.instagram.android",
-            "com.google.android.youtube",
-        )
-
         private var instance: AppDetectorService? = null
 
         var activeSessionPackage: String? = null
@@ -141,11 +136,23 @@ class AppDetectorService : AccessibilityService() {
 
     private fun checkSessionTimeUp() {
         val pkg = activeSessionPackage ?: return
+        if (!TargetApps.isAppEnabled(this, pkg)) {
+            Log.d(TAG, "Time up check: App $pkg is disabled in settings. Cancelling session and timers.")
+            endSession()
+            PauseActivity.closeIfPackage(pkg)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         if (now >= sessionEndTimeMillis) {
-            if (awayStartTimeMillis == null && !PauseActivity.isShowing) {
-                Log.d(TAG, "Time is up while user in target app $pkg. Launching Time's Up screen.")
-                launchPauseActivity(isTimesUp = true, pkg = pkg)
+            if (awayStartTimeMillis == null && (!PauseActivity.isShowing || PauseActivity.currentPackage != pkg || !PauseActivity.isTimesUp)) {
+                if (TargetApps.isAppEnabled(this, pkg)) {
+                    Log.d(TAG, "Time is up while user in target app $pkg. Launching Time's Up screen.")
+                    launchPauseActivity(isTimesUp = true, pkg = pkg)
+                } else {
+                    Log.d(TAG, "Pre-launch check: App $pkg is disabled. Cancelling.")
+                    endSession()
+                    PauseActivity.closeIfPackage(pkg)
+                }
             }
         }
     }
@@ -163,7 +170,19 @@ class AppDetectorService : AccessibilityService() {
             return
         }
 
-        if (TARGET_PACKAGES.contains(pkg)) {
+        val isTargetApp = TargetApps.ALL.any { it.packageName == pkg }
+        if (isTargetApp) {
+            if (!TargetApps.isAppEnabled(this, pkg)) {
+                Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Target app $pkg is disabled in settings. Cancelling active session if any.")
+                if (activeSessionPackage == pkg) {
+                    endSession()
+                }
+                if (PauseActivity.currentPackage == pkg) {
+                    PauseActivity.closeIfPackage(pkg)
+                }
+                return
+            }
+
             val wasAwayExpired = checkAwayTimeout()
             val now = SystemClock.elapsedRealtime()
 
@@ -172,9 +191,13 @@ class AppDetectorService : AccessibilityService() {
 
                 // Check if session time has expired
                 if (now >= sessionEndTimeMillis) {
-                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Session time expired for $pkg. Launching Time's Up screen.")
-                    if (!PauseActivity.isShowing) {
-                        launchPauseActivity(isTimesUp = true, pkg = pkg)
+                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Session time expired for $pkg.")
+                    if (!PauseActivity.isShowing || PauseActivity.currentPackage != pkg || !PauseActivity.isTimesUp) {
+                        if (TargetApps.isAppEnabled(this, pkg)) {
+                            launchPauseActivity(isTimesUp = true, pkg = pkg)
+                        } else {
+                            endSession()
+                        }
                     }
                     return
                 }
@@ -183,20 +206,31 @@ class AppDetectorService : AccessibilityService() {
                 return
             }
 
+            if (activeSessionPackage != null && activeSessionPackage != pkg) {
+                Log.d(TAG, "User switched from active session $activeSessionPackage to $pkg. Ending previous session.")
+                endSession()
+            }
+
             if (wasAwayExpired || activeSessionPackage == null) {
-                if (PauseActivity.isShowing) {
-                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: PauseActivity already showing. Skipping launch.")
+                if (PauseActivity.isShowing && PauseActivity.currentPackage == pkg && !PauseActivity.isTimesUp) {
+                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: PauseActivity already showing for $pkg. Skipping duplicate launch.")
                     return
                 }
 
-                Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Target app $pkg detected with no active session. Launching PauseActivity.")
-                launchPauseActivity(isTimesUp = false, pkg = pkg)
+                if (TargetApps.isAppEnabled(this, pkg)) {
+                    Log.d(TAG, "Package: $pkg, Class: $cls, Decision: Target app $pkg detected with no active session. Launching fresh PauseActivity.")
+                    launchPauseActivity(isTimesUp = false, pkg = pkg)
+                }
             }
         } else {
             if (isHomeLauncher(pkg) || isLaunchableApp(pkg)) {
                 val activePkg = activeSessionPackage
                 if (activePkg != null) {
-                    if (awayStartTimeMillis == null) {
+                    if (!TargetApps.isAppEnabled(this, activePkg)) {
+                        Log.d(TAG, "Active session package $activePkg is disabled. Cancelling session.")
+                        endSession()
+                        PauseActivity.finishIfShowing()
+                    } else if (awayStartTimeMillis == null) {
                         awayStartTimeMillis = SystemClock.elapsedRealtime()
                         Log.d(TAG, "Package: $pkg, Class: $cls, Decision: User away from $activePkg in $pkg. Away timer started.")
                     } else {
@@ -252,6 +286,12 @@ class AppDetectorService : AccessibilityService() {
     }
 
     private fun launchPauseActivity(isTimesUp: Boolean, pkg: String) {
+        if (!TargetApps.isAppEnabled(this, pkg)) {
+            Log.d(TAG, "Pre-launch check: App $pkg is disabled in settings. Cancelling launch.")
+            endSession()
+            PauseActivity.closeIfPackage(pkg)
+            return
+        }
         val intent = Intent(this, PauseActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(PauseActivity.EXTRA_TIMES_UP, isTimesUp)
